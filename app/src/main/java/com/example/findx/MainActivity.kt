@@ -7,7 +7,9 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.widget.*
@@ -56,10 +58,27 @@ class MainActivity : Activity() {
         ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
     }
 
+    fun deviceId(): String {
+        val existing = p.getString("device_id", null)
+        if (existing != null) return existing
+        val id = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)
+            ?: (Build.MODEL + "-" + System.currentTimeMillis())
+        p.edit().putString("device_id", id).apply()
+        return id
+    }
+
+    fun isRegistered(): Boolean = p.getBoolean("registered", false)
+
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         p = getSharedPreferences("cfg", MODE_PRIVATE)
-        if (!allGranted()) showPermissionScreen() else showHome()
+        if (!allGranted()) {
+            showPermissionScreen()
+        } else if (!isRegistered()) {
+            showRegistrationScreen()
+        } else {
+            showHome()
+        }
     }
 
     fun logoRow(): LinearLayout {
@@ -71,6 +90,7 @@ class MainActivity : Activity() {
         return row
     }
 
+    // ---------- Screen 1: permissions ----------
     fun showPermissionScreen() {
         val l = col()
         l.gravity = Gravity.CENTER_VERTICAL
@@ -86,10 +106,53 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(rc: Int, perms: Array<out String>, res: IntArray) {
         super.onRequestPermissionsResult(rc, perms, res)
-        if (allGranted()) showHome()
-        else Toast.makeText(this, "All permissions are required for FIND X to work.", Toast.LENGTH_LONG).show()
+        if (allGranted()) {
+            if (!isRegistered()) showRegistrationScreen() else showHome()
+        } else {
+            Toast.makeText(this, "All permissions are required for FIND X to work.", Toast.LENGTH_LONG).show()
+        }
     }
 
+    // ---------- Screen 2: registration (name this device) ----------
+    fun showRegistrationScreen() {
+        val l = col()
+        l.gravity = Gravity.CENTER_VERTICAL
+        add(l, logoRow())
+        add(l, tv("Set up this device", 13f, DIM), 4)
+        add(l, tv("Give this phone a name so you can recognize it in the owner panel.\n(e.g. \"My Phone\", \"Dad's Phone\")",
+            14f, TXT), 30)
+        val nameInput = EditText(this).apply {
+            hint = "e.g. My Phone"
+            background = box(CARD, 12)
+            setTextColor(TXT)
+            setHintTextColor(DIM)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        add(l, nameInput, 14)
+        val status = tv("", 13f, DIM)
+        val submit = btn("Continue", ACCENT, Color.WHITE) {
+            val name = nameInput.text.toString().trim()
+            if (name.isEmpty()) {
+                status.text = "Please enter a name for this device."
+                return@btn
+            }
+            status.text = "Registering..."
+            val payload = JSONObject().put("device_id", deviceId()).put("name", name).toString()
+            api("POST", "/device/register", payload) { code, j ->
+                if (code == 200) {
+                    p.edit().putBoolean("registered", true).putString("device_name", name).apply()
+                    showHome()
+                } else {
+                    status.text = j.optString("error", "Something went wrong. Please try again.")
+                }
+            }
+        }
+        add(l, submit, 20)
+        add(l, status, 12)
+        setContentView(l)
+    }
+
+    // ---------- Screen 3: home ----------
     fun showHome() {
         startService(Intent(this, FindXService::class.java))
         val root = col()
@@ -98,11 +161,15 @@ class MainActivity : Activity() {
         add(root, logoRow(), 0)
         add(root, tv("Remote device protection", 13f, DIM), 2)
 
+        val name = p.getString("device_name", "This device") ?: "This device"
         val statusCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; background = box(CARD); setPadding(dp(16), dp(14), dp(16), dp(14))
         }
-        statusCard.addView(tv("STATUS", 11f, DIM))
-        statusCard.addView(tv("ACTIVE - syncing in background", 15f, GREEN, true))
+        statusCard.addView(tv("DEVICE NAME", 11f, DIM))
+        statusCard.addView(tv(name, 16f, TXT, true))
+        statusCard.addView(tv("ACTIVE - syncing in background", 13f, GREEN, true).apply {
+            setPadding(0, dp(8), 0, 0)
+        })
         add(root, statusCard, 24)
 
         val ownerCard = LinearLayout(this).apply {
@@ -131,6 +198,7 @@ class MainActivity : Activity() {
         setContentView(sv)
     }
 
+    // ---------- Screen 4: owner panel ----------
     fun showOwnerPanel() {
         val root = col()
         val sv = ScrollView(this).apply { setBackgroundColor(BG); addView(root) }
