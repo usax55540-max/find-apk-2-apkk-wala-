@@ -1,25 +1,47 @@
 package com.example.findx
 
-import android.app.*
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.pm.ServiceInfo
 import android.hardware.camera2.CameraManager
 import android.location.Location
 import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.BatteryManager
 import android.media.MediaPlayer
+import android.media.MediaRecorder
 import android.media.RingtoneManager
-import android.os.*
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.Base64
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
+import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.app.NotificationCompat
-import com.google.android.gms.location.*
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleService
+import com.google.android.gms.location.LocationServices
 import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
-class FindXService : Service() {
-    private lateinit var client: FusedLocationProviderClient
+class FindXService : LifecycleService() {
+    private lateinit var client: com.google.android.gms.location.FusedLocationProviderClient
     private lateinit var deviceId: String
     private val handler = Handler(Looper.getMainLooper())
     private var ringPlayer: MediaPlayer? = null
     private var torchOn = false
+    private lateinit var cameraExecutor: ExecutorService
+    private var mediaRecorder: MediaRecorder? = null
+    private var audioFile: File? = null
+    private var isBusy = false
+    private val processingCommands = mutableSetOf<Int>()
 
     override fun onCreate() {
         super.onCreate()
@@ -30,6 +52,7 @@ class FindXService : Service() {
             id
         }
         client = LocationServices.getFusedLocationProviderClient(this)
+        cameraExecutor = Executors.newSingleThreadExecutor()
         startForegroundNotif()
         startUpdateLoop()
         startStateCheckLoop()
@@ -43,10 +66,13 @@ class FindXService : Service() {
             .setContentText("Syncing location and status")
             .setSmallIcon(android.R.drawable.ic_menu_mylocation)
             .build()
-        startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+        val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        startForeground(1, notif, type)
     }
 
-    // ---------- Send location + battery every 15s ----------
+    // ---------- Location + battery every 15s ----------
     private fun startUpdateLoop() {
         val r = object : Runnable {
             override fun run() {
@@ -77,7 +103,7 @@ class FindXService : Service() {
         }
     }
 
-    // ---------- Check server every 10s for ring/flashlight/commands ----------
+    // ---------- Check server every 10s ----------
     private fun startStateCheckLoop() {
         val r = object : Runnable {
             override fun run() {
@@ -109,7 +135,11 @@ class FindXService : Service() {
                     }
                     val pending = j.optJSONObject("pending_command")
                     if (pending != null) {
-                        handleCommand(pending.getInt("id"), pending.getString("type"))
+                        val cid = pending.getInt("id")
+                        if (!processingCommands.contains(cid)) {
+                            processingCommands.add(cid)
+                            handler.post { handleCommand(cid, pending.getString("type")) }
+                        }
                     }
                 }
                 c.disconnect()
@@ -117,7 +147,7 @@ class FindXService : Service() {
         }.start()
     }
 
-    // ---------- Ring (loud, even in silent mode) ----------
+    // ---------- Ring ----------
     private fun startRinging() {
         if (ringPlayer != null) return
         try {
@@ -163,27 +193,107 @@ class FindXService : Service() {
         } catch (e: Exception) {}
     }
 
-    // ---------- Commands (photo/audio/locate) ----------
+    // ---------- Commands ----------
     private fun handleCommand(commandId: Int, type: String) {
         when (type) {
             "locate_now" -> {
                 sendUpdate()
                 sendCommandResult(commandId, "location_sent")
             }
-            "photo_front", "photo_back", "audio_record" -> {
-                // Lightweight placeholder: full camera/audio capture requires
-                // CameraX / AudioRecord integration (see note below).
-                sendCommandResult(commandId, "not_implemented")
-            }
+            "photo_front" -> capturePhoto(commandId, true)
+            "photo_back" -> capturePhoto(commandId, false)
+            "audio_record" -> recordAudio(commandId)
         }
     }
 
-    private fun sendCommandResult(commandId: Int, result: String) {
+    private fun capturePhoto(commandId: Int, front: Boolean) {
+        if (isBusy) { sendCommandResult(commandId, "device busy, try again"); return }
+        isBusy = true
+        val providerFuture = ProcessCameraProvider.getInstance(this)
+        providerFuture.addListener({
+            try {
+                val provider = providerFuture.get()
+                val selector = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+                val imageCapture = ImageCapture.Builder().build()
+                provider.unbindAll()
+                provider.bindToLifecycle(this, selector, imageCapture)
+
+                imageCapture.takePicture(cameraExecutor, object : ImageCapture.OnImageCapturedCallback() {
+                    override fun onCaptureSuccess(image: ImageProxy) {
+                        try {
+                            val buffer = image.planes[0].buffer
+                            val bytes = ByteArray(buffer.remaining())
+                            buffer.get(bytes)
+                            val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                            sendCommandResult(commandId, b64, "image/jpeg")
+                        } catch (e: Exception) {
+                            sendCommandResult(commandId, "error: " + e.message)
+                        } finally {
+                            image.close()
+                            handler.post { provider.unbindAll() }
+                            isBusy = false
+                        }
+                    }
+                    override fun onError(exception: ImageCaptureException) {
+                        sendCommandResult(commandId, "error: " + exception.message)
+                        handler.post { provider.unbindAll() }
+                        isBusy = false
+                    }
+                })
+            } catch (e: Exception) {
+                sendCommandResult(commandId, "error: " + e.message)
+                isBusy = false
+            }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun recordAudio(commandId: Int) {
+        if (isBusy) { sendCommandResult(commandId, "device busy, try again"); return }
+        isBusy = true
+        try {
+            audioFile = File(cacheDir, "findx_audio_${System.currentTimeMillis()}.m4a")
+            mediaRecorder = MediaRecorder().apply {
+                setAudioSource(MediaRecorder.AudioSource.MIC)
+                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                setOutputFile(audioFile!!.absolutePath)
+                prepare()
+                start()
+            }
+            handler.postDelayed({ stopAndUploadAudio(commandId) }, 10_000)
+        } catch (e: Exception) {
+            sendCommandResult(commandId, "error: " + e.message)
+            isBusy = false
+        }
+    }
+
+    private fun stopAndUploadAudio(commandId: Int) {
+        try {
+            mediaRecorder?.apply { stop(); release() }
+            mediaRecorder = null
+            val bytes = audioFile?.readBytes()
+            if (bytes != null) {
+                val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                sendCommandResult(commandId, b64, "audio/mp4")
+            } else {
+                sendCommandResult(commandId, "error: no audio data")
+            }
+            audioFile?.delete()
+        } catch (e: Exception) {
+            sendCommandResult(commandId, "error: " + e.message)
+        } finally {
+            isBusy = false
+        }
+    }
+
+    private fun sendCommandResult(commandId: Int, data: String, mediaType: String = "text") {
+        processingCommands.remove(commandId)
         Thread {
             try {
                 val json = JSONObject()
                     .put("command_id", commandId)
-                    .put("result_data", result)
+                    .put("result_data", data)
+                    .put("media_type", mediaType)
                     .toString()
                 post("/device/command_result", json)
             } catch (e: Exception) {}
@@ -203,7 +313,6 @@ class FindXService : Service() {
         c.disconnect()
     }
 
-    override fun onBind(intent: android.content.Intent?) = null
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
         stopRinging()
