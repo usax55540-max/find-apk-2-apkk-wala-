@@ -7,7 +7,7 @@ import android.hardware.camera2.CameraManager
 import android.location.Location
 import android.media.AudioAttributes
 import android.media.AudioManager
-import android.media.BatteryManager
+import android.os.BatteryManager
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.media.RingtoneManager
